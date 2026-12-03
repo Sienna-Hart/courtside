@@ -16,10 +16,15 @@ let toastT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 3800); }
 
 const POS = { S: 'Setter', OH: 'Outside hitter', MB: 'Middle blocker', OPP: 'Opposite', L: 'Libero', DS: 'Defensive specialist' };
-const COLORS = ['#2856d6', '#d62839', '#0e9f6e', '#7c3aed', '#e07b00', '#101522'];
+const COLORS = ['#314E91', '#218EAE', '#4FA3C9', '#D93A4B', '#2E9E6B', '#F08A1C'];
+const lum = h => { const n = parseInt(h.slice(1), 16), f = v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }; return .2126 * f(n >> 16 & 255) + .7152 * f(n >> 8 & 255) + .0722 * f(n & 255); };
+function applyColor(c) {
+  c = /^#[0-9a-f]{6}$/i.test(c || '') ? c : COLORS[0];
+  const r = document.documentElement.style; r.setProperty('--us', c); r.setProperty('--on-us', lum(c) > .3 ? '#0F1B3D' : '#ffffff'); // white or navy text, whichever reads better on the team colour
+}
 const ORDER = [3, 2, 1, 4, 5, 0]; // court spots drawn left to right: front 4,3,2 then back 5,6,1
-const LOGO = '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="#fff" stroke="#101522" stroke-width="2.5"/><path d="M16 2c-3 6-3 12 0 14s9 5 13 3M16 16c-4 2-9 9-8 14M3 12c5-1 10 1 13 4" fill="none" stroke="#2856d6" stroke-width="2.5"/></svg>';
-const BALL = '<svg id="ball" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="#ffd84d" stroke="#101522" stroke-width="2.5"/><path d="M16 2c-3 6-3 12 0 14s9 5 13 3M16 16c-4 2-9 9-8 14M3 12c5-1 10 1 13 4" fill="none" stroke="#101522" stroke-width="2"/></svg>';
+const LOGO = '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="#FFD34D" stroke="#0F1B3D" stroke-width="2.5"/><path d="M16 2c-3 6-3 12 0 14s9 5 13 3M16 16c-4 2-9 9-8 14M3 12c5-1 10 1 13 4" fill="none" stroke="#0F1B3D" stroke-width="2.5"/></svg>';
+const BALL = '<svg id="ball" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="#FFD34D" stroke="#0F1B3D" stroke-width="2.5"/><path d="M16 2c-3 6-3 12 0 14s9 5 13 3M16 16c-4 2-9 9-8 14M3 12c5-1 10 1 13 4" fill="none" stroke="#0F1B3D" stroke-width="2"/></svg>';
 
 /* ---------- app state ---------- */
 let st, user = null, view = 'loading', authMode = 'in', authErr = '', myTeams = {};
@@ -28,6 +33,8 @@ let games = [], gameId = null, g = null, profiles = {}, editP = null;
 let unT = null, unG = null;
 let tab = 'game', sel = null, scope = 'game', U = [], confirmKey = '', lastBall = null;
 let scoreOnly = !!local('scoreOnly');
+let pending = null; // a kill, tip, block or error waiting for "who?"
+let hints = local('hints') !== false; // small explanations under the play buttons
 let video = null, src = null, fsel = -1, ffilter = 'all', fplayer = '', reel = null, filmOff = 0, clips = [];
 let cam = null, wake = null;
 
@@ -54,13 +61,14 @@ function point(gm, side) {
     if (wins(gm, 'us') >= need || wins(gm, 'them') >= need) gm.over = true;
   }
 }
-function apply(gm, pid, k, v, at) {
+function apply(gm, pid, k, v, at, h) {
   if (gm.over || gm.setDone) return;
   const e = { s: gm.si, pid, k, v, r: gm.rotN % 6, at };
+  if (h) e.h = h; // how a team-level point was won: ace, kill, block, tip or err
   gm.ev.push(e); if (pid) gm.last = pid;
   const win = (k === 'srv' && v === 'ace') || (k === 'atk' && v === 'kill') || k === 'blk' || (k === 'pt' && v === 'us');
   const lose = (k === 'srv' && v === 'err') || (k === 'atk' && v === 'err') || (k === 'pass' && v === 0) || (k === 'pt' && v === 'them');
-  if (win || lose) { e.p = win ? 'us' : 'them'; point(gm, e.p); }
+  if (win || lose) { e.p = win ? 'us' : 'them'; if (e.p === 'us' && gm.serve === 'them') e.so = true; point(gm, e.p); } // so = side out: we won the serve back and rotated
 }
 function startSet(gm, serve) {
   gm.si++; gm.sets.push({ us: 0, them: 0 });
@@ -68,9 +76,40 @@ function startSet(gm, serve) {
 }
 function snap() { U.push(JSON.stringify(g)); if (U.length > 100) U.shift(); }
 function saveGame() { if (!g || !gameId) return; st.set(`teams/${teamId}/games/${gameId}`, g).catch(e => toast('Could not save: ' + e.message)); }
-function rec(pid, k, v) {
+function rec(pid, k, v, h) {
   if (!g || !canScore() || g.over || g.setDone) return;
-  snap(); apply(g, pid, k, v, Date.now()); sel = null; saveGame(); render();
+  pending = null; snap(); apply(g, pid, k, v, Date.now(), h); sel = null;
+  if (g.ev.at(-1)?.so && !g.setDone) toast('Side out! Everyone rotates one spot. ' + first(pl(g.rot[0]).name) + ' is now serving.');
+  saveGame(); render();
+}
+// The "point for us / for them by" buttons. Kills, tips and blocks ask "who?" unless a player is already tapped.
+const WHOQ = { kill: 'Who got the kill?', tip: 'Who tipped it?', block: 'Who blocked it?', err: 'Whose error was it?' };
+function credit(p, how) {
+  if (how === 'kill') return rec(p, 'atk', 'kill');
+  if (how === 'tip') return rec(p, 'atk', 'kill', 'tip');
+  return rec(p, 'blk', null);
+}
+function quick(how, side = 'us') {
+  if (!g || !canScore() || g.over || g.setDone) return;
+  const stats = !scoreOnly, p = stats && sel && g.rot.includes(sel) ? sel : null;
+  if (side === 'us') {
+    if (how === 'ace') { if (g.serve !== 'us') return; return stats ? rec(g.rot[0], 'srv', 'ace') : rec(null, 'pt', 'us', 'ace'); }
+    if (how === 'err') return rec(null, 'pt', 'us', 'err');
+    if (p) return credit(p, how);
+    if (!stats) return rec(null, 'pt', 'us', how);
+  } else {
+    if (how === 'ace' && g.serve !== 'them') return;
+    if (how !== 'err' || !stats) return rec(null, 'pt', 'them', how);
+    if (p) return rec(p, 'pt', 'them', 'err');
+  }
+  pending = { side, how }; sel = null; render(); // ask who
+}
+function pickWho(id) {
+  const q = pending; if (!q) return;
+  pending = null;
+  if (q.side === 'them') return rec(id, 'pt', 'them', 'err');
+  if (id) return credit(id, q.how);
+  rec(null, 'pt', 'us', q.how);
 }
 
 /* ---------- stats ---------- */
@@ -90,13 +129,22 @@ const hit = (k, e, ta) => ta ? ((k - e) / ta).toFixed(3).replace(/^(-?)0\./, '$1
 const pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '–';
 const avg = (s, n) => n ? (s / n).toFixed(2) : '–';
 const ACT = { srv: { ace: 'Ace', in: 'Serve in', err: 'Serve error' }, atk: { kill: 'Kill', in: 'Attack in play', err: 'Attack error' } };
+const PASSW = { 3: ['Perfect', 'Setter can run any play'], 2: ['Good', 'Setter has to move a little'], 1: ['Poor', 'Only a high, easy ball'], 0: ['Aced', 'Not returned, point to them'] };
 function desc(e) {
-  if (e.k === 'pt') return e.v === 'us' ? 'Point won (their error)' : 'Point to ' + opp();
+  if (e.k === 'pt') return e.v === 'us' ? 'Point for us: ' + howText(e) : 'Point to ' + opp() + (e.h ? ': ' + howText(e) : '');
   const p = pl(e.pid), who = '#' + p.num + ' ' + first(p.name) + ': ';
   if (ACT[e.k]) return who + ACT[e.k][e.v];
-  if (e.k === 'pass') return who + 'Pass ' + e.v;
+  if (e.k === 'pass') return who + 'Pass rated ' + e.v + ' (' + (PASSW[e.v]?.[0] ?? '') + ')';
   return who + ({ blk: 'Block', dig: 'Dig', ast: 'Assist' }[e.k] || e.k);
 }
+// How a point was won (for us) or lost, read from the play that ended it
+const WON = { ace: 'Ace', kill: 'Kill', block: 'Block', tip: 'Tip', err: 'Their error', point: 'Point' };
+const wonKey = e => e.k === 'srv' ? 'ace' : e.k === 'atk' ? (e.h === 'tip' ? 'tip' : 'kill') : e.k === 'blk' ? 'block' : (e.h || 'point');
+const loseKey = e => e.k === 'srv' ? 'srverr' : e.k === 'atk' ? 'atkerr' : e.k === 'pass' ? 'aced' : ({ ace: 'tace', kill: 'tkill', block: 'tblock', tip: 'ttip', err: 'oerr' }[e.h] || 'theirs');
+const LOST = { srv: 'Our serve error', atk: 'Our attack error', pass: 'Aced pass' };
+const THEM = { ace: 'Ace', kill: 'Kill', block: 'Block', tip: 'Tip', err: 'Our error' };
+const howText = e => e.p === 'us' ? WON[wonKey(e)] : e.k === 'pt' ? (THEM[e.h] || 'Point') : (LOST[e.k] || 'Point');
+const touchText = e => ACT[e.k]?.[e.v] || ({ pass: 'Pass rated ' + e.v + ' (' + (PASSW[e.v]?.[0] ?? '') + ')', dig: 'Dig', ast: 'Assist', blk: 'Block' }[e.k] || e.k);
 const seasonGames = () => { const list = games.filter(x => x.id !== gameId); if (g) list.push({ id: gameId, ...g }); return list; };
 
 /* ---------- loading data ---------- */
@@ -106,7 +154,7 @@ async function loadMyTeams() {
   try { myTeams = (await st.get('users/' + user.uid))?.teams || {}; } catch (e) { myTeams = {}; }
 }
 async function goHome() {
-  cleanup(); closeCam(); view = 'home'; teamId = team = null; try { history.replaceState(null, '', location.pathname); } catch (e) { }
+  cleanup(); closeCam(); view = 'home'; teamId = team = null; applyColor(); try { history.replaceState(null, '', location.pathname); } catch (e) { }
   await loadMyTeams();
   if (st.mode === 'demo' && !Object.keys(myTeams).length && !local('demoSeeded')) { await seedDemo(); return; }
   render();
@@ -126,7 +174,7 @@ async function openTeam(id) {
   }, () => { teamErr = 'private'; render(); });
 }
 async function afterTeamLoad() {
-  document.documentElement.style.setProperty('--us', team.color || COLORS[0]);
+  applyColor(team.color);
   if (role === 'owner') { try { codes = await st.get(`teams/${teamId}/private/codes`); } catch (e) { } }
   loadGames(); if (isIn()) loadProfiles();
   render();
@@ -221,7 +269,7 @@ async function seedDemo() {
 
 /* ---------- views: header ---------- */
 function renderTop() {
-  const brand = `<div class="logo">${LOGO}Courtside</div>`;
+  const brand = `<div class="logo"><img src="logo.svg" alt="Courtside"></div>`;
   if (view !== 'team' || !team) {
     $('#top').innerHTML = brand + (user ? `<div class="hr">${view === 'team' ? '<button class="link" data-home>Your teams</button>' : ''}${st.mode === 'cloud' ? `<span>${esc(user.name)}</span><button class="link" data-signout>Sign out</button>` : ''}</div>` : '');
   } else {
@@ -235,7 +283,7 @@ function renderTop() {
 /* ---------- views: sign in and home ---------- */
 function viewSignin() {
   const up = authMode === 'up';
-  return `<section class="auth"><div class="authcard">
+  return `<section class="auth"><div class="authcard"><img src="logo.svg" alt="" style="width:220px;max-width:70%;display:block;margin:0 auto 8px">
     <h1>${up ? 'Create your account' : 'Sign in to Courtside'}</h1>
     <p>Keep score, track every player and let families follow the game live.</p>
     <button class="gbtn" data-google><svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#4285F4" d="M45 24.5c0-1.6-.1-3.1-.4-4.5H24v8.5h11.8c-.5 2.8-2 5.1-4.4 6.7v5.6h7.1c4.2-3.8 6.5-9.5 6.5-16.3z"/><path fill="#34A853" d="M24 46c5.9 0 10.9-2 14.5-5.3l-7.1-5.6c-2 1.3-4.5 2.1-7.4 2.1-5.7 0-10.6-3.9-12.3-9.1H4.4v5.7C8 41.1 15.4 46 24 46z"/><path fill="#FBBC05" d="M11.7 28.1c-.4-1.3-.7-2.7-.7-4.1s.3-2.8.7-4.1v-5.7H4.4C2.9 17.2 2 20.5 2 24s.9 6.8 2.4 9.8l7.3-5.7z"/><path fill="#EA4335" d="M24 10.8c3.2 0 6.1 1.1 8.4 3.3l6.3-6.3C34.9 4.2 29.9 2 24 2 15.4 2 8 6.9 4.4 14.2l7.3 5.7c1.7-5.2 6.6-9.1 12.3-9.1z"/></svg>Continue with Google</button>
@@ -263,17 +311,24 @@ function viewHome() {
 }
 
 /* ---------- views: game (scorer) and live (everyone else) ---------- */
-const grp = (t, a) => `<div class="grp"><h4>${t}</h4><div class="row">${a.map(([d, l, c]) => `<button class="act ${c}" data-a="${d}">${l}</button>`).join('')}</div></div>`;
+const UNDOSVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3 2.5 6.5 6 10M3 6.5h6.5a4 4 0 0 1 0 8H7"/></svg>';
 function scoreboard(edit) {
   const c = g.sets[g.si], lock = !edit || g.setDone || g.over ? 'disabled' : '';
   const lastAt = g.ev.at(-1)?.at || g.created, live = !g.over && Date.now() - lastAt < 15 * 60000;
   const badge = g.over ? '<span class="final">Final</span>' : live ? '<span class="live"><i></i>Live</span>' : '';
+  const HOWU = [['ace', 'Ace'], ['kill', 'Kill'], ['block', 'Block'], ['tip', 'Tip'], ['err', 'Their error']];
+  const HOWT = [['ace', 'Ace'], ['kill', 'Kill'], ['block', 'Block'], ['tip', 'Tip'], ['err', 'Our error']];
+  const chips = (list, attr, side) => list.map(([k, l]) => `<button class="chip ${side}" ${attr}="${k}" ${lock || (k === 'ace' && g.serve !== side) ? 'disabled' : ''}>${l}</button>`).join('');
+  const how = !edit ? '' : `<div class="hows"><div class="how"><small>Point for us by</small><div class="chips" role="group" aria-label="Point for us, scored by">${chips(HOWU, 'data-how', 'us')}</div></div>
+    <div class="how"><small>Point for them by</small><div class="chips" role="group" aria-label="Point for them, scored by">${chips(HOWT, 'data-howt', 'them')}</div></div></div>`;
   const dots = Array.from({ length: team.bestOf }, (_, i) => `<i class="${g.sets[i]?.winner || (i === g.si ? 'cur' : '')}"></i>`).join('');
+  const sv = side => g.serve === side && !g.over ? '<span class="srv">Serving</span>' : '';
   return `<section class="sb" aria-label="Scoreboard">
-    <div class="side"><div class="tn">${esc(team.name)} ${g.serve === 'us' && !g.over ? '<span class="srv">serving</span>' : ''}</div><div class="sc">${c.us}</div>${edit ? `<button class="pt" data-pt="us" ${lock}>+1 Us</button>` : ''}</div>
-    <div class="mid">${badge}<div>Set ${g.si + 1}</div><div class="sw">${wins(g, 'us')}–${wins(g, 'them')}</div><div class="dots">${dots}</div><div>Rotation ${g.rotN % 6 + 1}</div></div>
-    <div class="side them"><div class="tn">${esc(opp())} ${g.serve === 'them' && !g.over ? '<span class="srv">serving</span>' : ''}</div><div class="sc">${c.them}</div>${edit ? `<button class="pt" data-pt="them" ${lock}>+1 Them</button>` : ''}</div>
-  </section>`;
+    <div class="info">${badge}<b>Set ${g.si + 1}</b><span>Sets ${wins(g, 'us')}–${wins(g, 'them')}</span><span class="dots">${dots}</span><span>Rotation ${g.rotN % 6 + 1}</span></div>
+    <div class="blks">
+      <div class="blk us"><div class="tn">${esc(team.name)}</div><div class="sv">${sv('us')}</div><div class="sc">${c.us}</div>${edit ? `<button class="pt" data-pt="us" ${lock}>+1 Us</button>` : ''}</div>
+      <div class="blk them"><div class="tn">${esc(opp())}</div><div class="sv">${sv('them')}</div><div class="sc">${c.them}</div>${edit ? `<button class="pt" data-pt="them" ${lock}>+1 Them</button>` : ''}</div>
+    </div>${how}</section>`;
 }
 function court(edit) {
   const lock = g.setDone || g.over;
@@ -282,11 +337,24 @@ function court(edit) {
     return edit ? `<button class="pl${sel === id ? ' on' : ''}" data-sel="${esc(id)}" aria-label="Number ${esc(p.num)} ${esc(p.name)}, position ${i + 1}">${inner}</button>`
       : `<div class="pl ro" data-sel="${esc(id)}" role="img" aria-label="Number ${esc(p.num)} ${esc(p.name)}, position ${i + 1}">${inner}</div>`;
   }).join('');
-  return `<div class="floor"><div class="court"><div class="net"></div><div class="atk"></div><span class="lbl" style="top:6px">Front row</span><span class="lbl" style="bottom:6px">Back row</span><div class="spots">${spots}${BALL}</div></div></div>`;
+  return `<div class="floor"><div class="court${pending ? ' ask' : ''}"><div class="net"></div><div class="atk"></div><span class="lbl" style="top:6px">Front row</span><span class="lbl" style="bottom:6px">Back row</span><div class="spots">${spots}${BALL}</div></div></div>`;
 }
-function logList(n) {
-  const log = g.ev.slice(-n).reverse().map(e => `<li><span class="ls">Set ${e.s + 1}</span><span>${esc(desc(e))}</span>${e.p ? `<em class="${e.p}">${e.p === 'us' ? '+1 us' : '+1 them'}</em>` : ''}</li>`).join('');
-  return log ? `<ul class="log">${log}</ul>` : '<p>No plays yet.</p>';
+// Newest first. Every row says which set and point it belongs to; a point row says who won it and how.
+// Taps that don't end a point (passes, digs, serves in) are listed quietly under the point being played.
+function logRows() {
+  const done = {};
+  return g.ev.map(e => { if (e.p) done[e.s] = (done[e.s] || 0) + 1; return { e, n: (done[e.s] || 0) + (e.p ? 0 : 1) }; });
+}
+function logRow({ e, n }, noWho) {
+  const who = e.pid && !noWho ? `<span class="who2">#${esc(pl(e.pid).num)} ${esc(first(pl(e.pid).name))}</span>` : '<span></span>';
+  const ls = `<span class="ls">Set ${e.s + 1} · Pt ${n}</span>`;
+  if (!e.p) return `<li class="touch">${ls}<span>${esc(touchText(e))}</span>${who}</li>`;
+  const so = e.so ? '<span class="so">Side out, rotated</span>' : '';
+  return `<li class="won ${e.p}">${ls}<b>${esc(e.p === 'us' ? first(team.name) : first(opp()))}</b><span>${esc(howText(e))} ${who} ${so}</span></li>`;
+}
+function logList(n, all = true) {
+  const li = logRows().filter(r => all || r.e.p).slice(-n).reverse().map(r => logRow(r)).join('');
+  return li ? `<ul class="log">${li}</ul>` : '<p>No plays yet.</p>';
 }
 function gameBar() {
   const opts = games.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
@@ -298,30 +366,38 @@ function viewGame() {
   if (!team) return '';
   if (!g) return gameBar() + `<div class="empty"><h2>${canScore() ? 'Start your first game' : 'No game yet'}</h2><p>${canScore() ? (validLineup() ? 'Type the opponent above and tap New game.' : 'Add at least 6 players and pick a starting lineup in Team first.') : 'When the scorer starts a game, the score shows up here live.'}</p>${canScore() && !validLineup() ? '<button class="act good" data-tab="team">Go to Team</button>' : ''}</div>`;
   const edit = canScore() && gameId === team.curGame;
-  if (!edit) return gameBar() + scoreboard(false) + `<div class="play">${court(false)}<div class="panel"><div class="loghead"><h4>Play by play</h4></div>${logList(12)}</div></div>`;
+  if (!edit) return gameBar() + scoreboard(false) + `<div class="play">${court(false)}<div class="panel"><div class="loghead"><h4>Play by play</h4></div>${logList(12, false)}</div></div>`;
   const c = g.sets[g.si], lock = g.setDone || g.over;
-  const mode = `<div class="recbar"><div class="mode" role="group" aria-label="Scoring mode"><button data-mode="stats" aria-pressed="${!scoreOnly}">Stats</button><button data-mode="score" aria-pressed="${scoreOnly}">Score only</button></div>
-    ${g.film0 ? `<span class="note">Camera start marked at ${new Date(g.film0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</span>` : `<button class="rec" data-film0><i></i>Mark camera start</button><span class="note">Filming with a normal camera app? Tap this the moment it starts. Recording in Courtside's Film tab doesn't need it.</span>`}</div>`;
+  const srv = pl(g.rot[0]);
+  const serving = g.over || g.setDone ? '' : g.serve === 'us' ? `<span class="serving"><i></i>Serving: <b>#${esc(srv.num)} ${esc(srv.name)}</b></span>` : `<span class="serving off">${esc(opp())} serving</span>`;
+  const mode = `<div class="recbar"><div class="mode" role="group" aria-label="Scoring mode"><button data-mode="stats" aria-pressed="${!scoreOnly}">Stats</button><button data-mode="score" aria-pressed="${scoreOnly}">Score only</button></div>${serving}
+    ${g.film0 ? `<span class="note">Camera start marked at ${new Date(g.film0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</span>` : `<button class="rec" data-film0 title="Using a normal camera app? Tap this the moment it starts filming."><i></i>Mark camera start</button>`}<button class="undo" data-undo ${U.length ? '' : 'disabled'}>${UNDOSVG}Undo</button></div>`;
+  const askbar = pending ? `<div class="askbar"><b>${esc(WHOQ[pending.how])}</b><span>Tap their circle on the court.</span><button class="act" data-who="">Skip</button><button class="act ghost" data-cancelhow>Cancel</button></div>` : '';
   let panel;
   if (g.over) { const w = wins(g, 'us') > wins(g, 'them'); panel = `<div class="ban"><h3>${esc(w ? team.name : opp())} win the match ${Math.max(wins(g, 'us'), wins(g, 'them'))}–${Math.min(wins(g, 'us'), wins(g, 'them'))}</h3><p>The full box score is in Stats.</p></div><div class="row"><button class="act good" data-tab="stats">See stats</button></div>`; }
   else if (g.setDone) panel = `<div class="ban"><h3>${esc(c.winner === 'us' ? team.name : opp())} win set ${g.si + 1}, ${c.us}–${c.them}</h3><p>Who serves first in set ${g.si + 2}?</p></div><div class="row"><button class="act good" data-start="us">We serve</button><button class="act" data-start="them">They serve</button></div>`;
+  else if (pending) panel = `<div class="ban"><h3>${esc(WHOQ[pending.how])}</h3><p style="margin-top:6px">Tap their circle on the court. Skip it if you're not sure.</p></div>`;
   else if (sel && g.rot.includes(sel) && !scoreOnly) {
-    const p = pl(sel), bench = team.roster.filter(x => !g.rot.includes(x.id));
+    const p = pl(sel), bench = team.roster.filter(x => !g.rot.includes(x.id)), m = statsFor(g.ev)[sel] || {};
+    const opt = (d, t, s) => `<button class="opt" data-a="${d}"><b>${t}</b>${hints ? `<small>${s}</small>` : ''}</button>`;
+    const mine = logRows().filter(r => r.e.pid === sel).slice(-6).reverse().map(r => logRow(r, true)).join('');
     panel = `<div class="who"><b>#${esc(p.num)}</b><strong>${esc(p.name)}</strong><span>${esc(POS[p.pos] || '')}</span><button class="x" data-close aria-label="Close">×</button></div>
-    ${grp('Serve', [['srv:ace', 'Ace', 'good'], ['srv:in', 'In', ''], ['srv:err', 'Error', 'bad']])}
-    ${grp('Pass, rated 0 to 3', [['pass:3', '3 Perfect', 'good'], ['pass:2', '2 Good', ''], ['pass:1', '1 Poor', ''], ['pass:0', '0 Aced', 'bad']])}
-    ${grp('Attack', [['atk:kill', 'Kill', 'good'], ['atk:in', 'In play', ''], ['atk:err', 'Error', 'bad']])}
-    ${grp('Block, dig, set', [['blk:', 'Block', 'good'], ['dig:', 'Dig', ''], ['ast:', 'Assist', '']])}
-    ${bench.length ? `<div class="grp"><h4>Sub in for ${esc(first(p.name))}</h4><div class="row">${bench.map(b => `<button class="act ghost" data-sub="${esc(b.id)}">#${esc(b.num)} ${esc(first(b.name))}</button>`).join('')}</div></div>` : ''}`;
+    <div class="pst">${[['Serves', m.sa], ['Aces', m.ace], ['Kills', m.k], ['Blocks', m.blk], ['Passes', m.pn], ['Pass avg', avg(m.ps, m.pn)], ['Digs', m.dig], ['Assists', m.ast]].map(([l, v]) => `<div><b>${v ?? 0}</b><small>${l}</small></div>`).join('')}</div>
+    <p class="cap">${esc(first(p.name))}'s totals this game. Tap what they just did:</p>
+    <div class="grp"><h4>Serve</h4><div class="opts o3">${opt('srv:ace', 'Ace', 'Point for us')}${opt('srv:in', 'In', 'Rally goes on')}${opt('srv:err', 'Error', 'Point for them')}</div></div>
+    <div class="grp"><h4>Pass <span>(receiving a serve)</span></h4><div class="opts o4">${[3, 2, 1, 0].map(n => opt('pass:' + n, n + ' · ' + PASSW[n][0], PASSW[n][1])).join('')}</div></div>
+    <div class="grp"><h4>Attack <span>(hitting the ball over)</span></h4><div class="opts o4">${opt('atk:kill', 'Kill', 'Point for us')}${opt('atk:tip', 'Tip', 'Soft shot, point for us')}${opt('atk:in', 'In play', 'Rally goes on')}${opt('atk:err', 'Error', 'Point for them')}</div></div>
+    <div class="grp"><h4>Other</h4><div class="opts o3">${opt('blk:', 'Block', 'Point for us')}${opt('dig:', 'Dig', 'Keeps the rally alive')}${opt('ast:', 'Assist', 'Sets up a kill')}</div></div>
+    ${bench.length ? `<details class="subs"><summary>Substitute ${esc(first(p.name))}</summary><div class="row">${bench.map(b => `<button class="act" data-sub="${esc(b.id)}">#${esc(b.num)} ${esc(first(b.name))}</button>`).join('')}</div></details>` : ''}
+    <div class="grp"><h4>${esc(first(p.name))}'s plays this game</h4>${mine ? `<ul class="log">${mine}</ul>` : '<p class="note" style="margin:0">Nothing yet.</p>'}</div>
+    <label class="hintsw" for="hintsw"><input type="checkbox" id="hintsw" ${hints ? 'checked' : ''}> Show hints under the buttons</label>`;
   }
   else panel = scoreOnly ? `<div><h3>Score only</h3><p style="margin-top:6px">Tap the big buttons when a point ends. Rotations and serving still update, and families see it live.</p></div>`
-    : `<div><h3>Tap a player on the court</h3><p style="margin-top:6px">Aces, kills, blocks and errors go on the scoreboard by themselves. Use +1 for points nobody on your team touched.</p></div>
+    : `<div><h3>Tap a player on the court</h3><p style="margin-top:6px">Tap a player to log what they did, like a serve, pass, hit or block. Or use the buttons under the scoreboard to give a point without picking anyone. Aces go to the server automatically.</p></div>
     ${g.ev.length ? '' : `<div class="grp"><h4>Who serves first?</h4><div class="row"><button class="act ${g.serve === 'us' ? 'good' : ''}" data-first="us">We do</button><button class="act ${g.serve === 'them' ? 'good' : ''}" data-first="them">They do</button></div></div>`}`;
-  const server = pl(g.rot[0]);
-  const serveBar = !scoreOnly && !lock && g.serve === 'us' ? `<div class="servebar"><span>Serving: #${esc(server.num)} ${esc(server.name)}</span><div class="row"><button class="act good" data-srv="ace">Ace</button><button class="act" data-srv="in">In</button><button class="act bad" data-srv="err">Error</button></div></div>` : '';
   const big = scoreOnly ? `<div class="bigpts"><button data-pt="us" ${lock ? 'disabled' : ''}>+1 Us</button><button class="t" data-pt="them" ${lock ? 'disabled' : ''}>+1 Them</button></div>` : '';
-  const logBox = `<div class="loghead"><h4>Last plays</h4><button class="act ghost" data-undo ${U.length ? '' : 'disabled'}>Undo</button></div>${logList(6)}`;
-  return gameBar() + scoreboard(true) + mode + serveBar + big
+  const logBox = `<div class="loghead"><h4>Last plays</h4></div>${logList(8)}`;
+  return gameBar() + scoreboard(true) + mode + askbar + big
     + (scoreOnly ? `<div class="panel" style="margin-top:18px">${panel}${logBox}</div>` : `<div class="play">${court(true)}<div class="panel">${panel}${logBox}</div></div>`);
 }
 
@@ -338,8 +414,8 @@ function viewStats() {
   const th = best(o => o.k * 1000 + (o.ta ? (o.k - o.e) / o.ta : 0), o => o.k > 0), bp = best(o => o.ps / o.pn, o => o.pn >= 3), ac = best(o => o.ace, o => o.ace > 0);
   const nm = id => '#' + esc(pl(id).num) + ' ' + esc(first(pl(id).name));
   const cnt = f => evs.filter(f).length;
-  const won = [['Kills', T.k], ['Aces', T.ace], ['Blocks', T.blk], ['Their errors', cnt(e => e.k === 'pt' && e.v === 'us')]];
-  const lost = [['Attack errors', T.e], ['Serve errors', T.se], ['Aced passes', cnt(e => e.k === 'pass' && e.v === 0)], ['Their winners', cnt(e => e.k === 'pt' && e.v === 'them')]];
+  const won = [['Kills', 'kill'], ['Aces', 'ace'], ['Blocks', 'block'], ['Tips', 'tip'], ['Their errors', 'err'], ['Other points', 'point']].map(([l, k]) => [l, cnt(e => e.p === 'us' && wonKey(e) === k)]).filter(x => x[1]);
+  const lost = [['Their aces', 'tace'], ['Their kills', 'tkill'], ['Their blocks', 'tblock'], ['Their tips', 'ttip'], ['Our attack errors', 'atkerr'], ['Our serve errors', 'srverr'], ['Aced passes', 'aced'], ['Our other errors', 'oerr'], ['Other points', 'theirs']].map(([l, k]) => [l, cnt(e => e.p === 'them' && loseKey(e) === k)]).filter(x => x[1]);
   const mx = Math.max(1, ...won.concat(lost).map(x => x[1])), sw = won.reduce((a, x) => a + x[1], 0), sl = lost.reduce((a, x) => a + x[1], 0);
   const bars = (a, t) => a.map(([l, v]) => `<div class="br ${t}"><span>${l}</span><div style="width:${Math.max(v / mx * 100, 1)}%"></div><b>${v}</b></div>`).join('');
   const rows = team.roster.slice().sort((a, b) => (+a.num || 99) - (+b.num || 99)).map(p => {
@@ -356,7 +432,7 @@ function viewStats() {
     <div class="fig"><small>Ace leader</small><big>${ac ? nm(ac) : '–'}</big><span>${ac ? `${m[ac].ace} aces in ${m[ac].sa} serves` : 'No aces yet'}</span></div>
     <div class="fig"><small>Team hitting</small><big>${hit(T.k, T.e, T.ta)}</big><span>${T.k} kills, ${T.e} errors, ${T.ta} attempts</span></div>
   </div>
-  <div class="bars"><div><h3>How we scored (${sw})</h3>${bars(won, '')}</div><div><h3>How they scored (${sl})</h3>${bars(lost, 't')}</div></div>
+  <div class="bars"><div><h3>How we scored (${sw})</h3>${bars(won, '') || '<p class="note" style="margin:0">None yet</p>'}</div><div><h3>How they scored (${sl})</h3>${bars(lost, 't') || '<p class="note" style="margin:0">None yet</p>'}</div></div>
   <div class="scroll"><table><thead><tr><th>#</th><th>Player</th><th>Serves</th><th>Aces</th><th>Srv err</th><th>Srv %</th><th>Kills</th><th>Att err</th><th>Att</th><th>Hit %</th><th>Pass avg</th><th>Blk</th><th>Digs</th><th>Ast</th></tr></thead>
   <tbody>${rows}<tr class="tot"><td></td><td>Team</td><td>${T.sa}</td><td>${T.ace}</td><td>${T.se}</td><td>${pct(T.sa - T.se, T.sa)}</td><td>${T.k}</td><td>${T.e}</td><td>${T.ta}</td><td>${hit(T.k, T.e, T.ta)}</td><td>${avg(T.ps, T.pn)}</td><td>${T.blk}</td><td>${T.dig}</td><td>${T.ast}</td></tr></tbody></table></div>
   <p class="note">Hit % is (kills − attack errors) ÷ attempts. Pass average uses the 0–3 scale, where 2.0 and up is solid.</p></section>`;
@@ -505,7 +581,7 @@ function closeCam() {
 }
 setInterval(() => { const t = $('#camtm'); if (t && cam?.rec && cam.clip) t.textContent = fmt((Date.now() - cam.clip.start) / 1000); }, 500);
 
-const FILT = { all: ['All plays', () => true], points: ['Points', e => e.p], kills: ['Kills', e => e.k === 'atk' && e.v === 'kill'], aces: ['Aces', e => e.k === 'srv' && e.v === 'ace'], blocks: ['Blocks', e => e.k === 'blk'], errors: ['Points lost', e => e.p === 'them'] };
+const FILT = { all: ['All plays', () => true], points: ['Points', e => e.p], kills: ['Kills', e => e.p === 'us' && ['kill', 'tip'].includes(wonKey(e))], aces: ['Aces', e => e.p === 'us' && wonKey(e) === 'ace'], blocks: ['Blocks', e => e.p === 'us' && wonKey(e) === 'block'], errors: ['Points lost', e => e.p === 'them'] };
 const tOf = e => (e.at - src.start) / 1000 + filmOff;
 function filmList() {
   if (!g || !src) return [];
@@ -589,8 +665,17 @@ function render() {
   else if (teamErr === 'missing') html = `<div class="empty"><h2>Team not found</h2><p>The link may be old, or the team was deleted.</p>${user ? '<button class="act good" data-home>Your teams</button>' : ''}</div>`;
   else if (!team) html = '<p class="note">Loading team…</p>';
   else html = { game: viewGame, stats: viewStats, film: viewFilm, rot: viewRot, players: viewPlayers, team: viewTeam }[tab]();
+  const before = {}; // where each player's circle was, so a rotation slides instead of jumping
+  if (view === 'team' && tab === 'game') document.querySelectorAll('.pl[data-sel]').forEach(el => { before[el.dataset.sel] = el.getBoundingClientRect(); });
   $('#view').innerHTML = html;
-  if (view === 'team' && tab === 'game') placeBall(true);
+  if (view === 'team' && tab === 'game') {
+    placeBall(true);
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) document.querySelectorAll('.pl[data-sel]').forEach(el => {
+      const b = before[el.dataset.sel]; if (!b) return;
+      const a = el.getBoundingClientRect(), dx = b.left - a.left, dy = b.top - a.top;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) el.animate([{ transform: `translate(${dx}px,${dy}px)` }, { transform: 'none' }], { duration: 550, easing: 'cubic-bezier(.3,.9,.3,1)' });
+    });
+  }
   if (view === 'team' && tab === 'film') { const s = $('#vslot'); if (s) s.appendChild(getVideo()); const p = $('.plays'); if (p) p.scrollTop = sc; }
 }
 
@@ -600,6 +685,7 @@ document.addEventListener('click', async ev => {
   const d = t.dataset, prevKey = confirmKey;
   const twoTap = key => { if (prevKey === key) { confirmKey = ''; return true; } confirmKey = key; render(); return false; };
   confirmKey = '';
+  if (pending && !('who' in d || 'cancelhow' in d || d.sel || d.how || d.howt)) pending = null;
   if (d.tab) { tab = d.tab; sel = null; editP = null; if (tab === 'stats' || tab === 'players') loadGames(); if (tab === 'players') loadProfiles(); if (tab === 'film') refreshClips(); render(); scrollTo(0, 0); return; }
   if ('home' in d) { goHome(); return; }
   if ('signin' in d) { cleanup(); view = 'signin'; render(); return; }
@@ -608,10 +694,13 @@ document.addEventListener('click', async ev => {
   if (d.authmode) { authMode = d.authmode; authErr = ''; render(); return; }
   if ('reset' in d) { const em = $('#aemail')?.value.trim(); if (!em) { authErr = 'Type your email first, then tap Forgot password.'; render(); return; } try { await st.resetPassword(em); toast('Password reset email sent.'); } catch (e) { authErr = friendly(e); render(); } return; }
   if (d.open) { openTeam(d.open); return; }
-  if (d.sel) { sel = sel === d.sel ? null : d.sel; render(); return; }
+  if (d.sel) { if (pending) { pickWho(d.sel); return; } sel = sel === d.sel ? null : d.sel; render(); return; }
+  if ('who' in d) { pickWho(d.who || null); return; }
+  if ('cancelhow' in d) { pending = null; render(); return; }
   if ('close' in d) { sel = null; render(); return; }
-  if (d.a) { const [k, v] = d.a.split(':'); rec(sel, k, k === 'pass' ? +v : (v || null)); return; }
-  if (d.srv) { rec(g.rot[0], 'srv', d.srv); return; }
+  if (d.a) { const [k, v] = d.a.split(':'); if (k === 'atk' && v === 'tip') rec(sel, 'atk', 'kill', 'tip'); else rec(sel, k, k === 'pass' ? +v : (v || null)); return; }
+  if (d.how) { quick(d.how); return; }
+  if (d.howt) { quick(d.howt, 'them'); return; }
   if (d.pt) { rec(null, 'pt', d.pt); return; }
   if (d.mode) { scoreOnly = d.mode === 'score'; local('scoreOnly', scoreOnly); sel = null; render(); return; }
   if ('undo' in d) { if (U.length) { g = JSON.parse(U.pop()); sel = null; saveGame(); render(); } return; }
@@ -620,7 +709,7 @@ document.addEventListener('click', async ev => {
   if (d.first) { g.serve = d.first; saveGame(); render(); return; }
   if ('film0' in d) { snap(); g.film0 = Date.now(); saveGame(); render(); toast('Camera start marked.'); return; }
   if (d.scope) { scope = d.scope; render(); return; }
-  if (d.color) { saveTeam({ color: d.color }); document.documentElement.style.setProperty('--us', d.color); render(); return; }
+  if (d.color) { saveTeam({ color: d.color }); applyColor(d.color); render(); return; }
   if ('add' in d) { const id = 'p' + Date.now().toString(36); team.roster.push({ id, num: '', name: '', pos: 'OH' }); saveTeam({ roster: team.roster }); render(); document.querySelector(`input[data-f="name"][data-id="${id}"]`)?.focus(); return; }
   if (d.del) { saveTeam({ roster: team.roster.filter(p => p.id !== d.del), lineup: team.lineup.map(x => x === d.del ? '' : x) }); render(); return; }
   if (d.copy != null) { try { await navigator.clipboard.writeText(d.copy); toast('Copied.'); } catch (e) { toast('Copy failed. Press and hold to copy instead.'); } return; }
@@ -665,6 +754,7 @@ document.addEventListener('submit', async ev => {
 });
 document.addEventListener('change', ev => {
   const t = ev.target, d = t.dataset;
+  if (t.id === 'hintsw') { hints = t.checked; local('hints', hints); render(); return; }
   if (t.id === 'vid') { const fl = t.files?.[0]; if (fl) setSource({ kind: 'file', id: 'file', start: g.film0 || ((g.ev[0]?.at || Date.now()) - 15000), name: fl.name, url: URL.createObjectURL(fl) }); if (!g.film0) toast('No camera start was marked, so the timing is a guess. Use the sync buttons to line it up.'); return; }
   if (t.id === 'fplayer') { fplayer = t.value; reel = null; render(); return; }
   if (t.id === 'gpick') { watchGame(t.value); return; }
