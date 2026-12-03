@@ -1,0 +1,84 @@
+rules_version = '2';
+
+// Courtside security rules. Paste this whole file into
+// Firebase console → Firestore Database → Rules, then click Publish.
+//
+// Who can do what:
+//   owner   = the person who created the team: everything
+//   scorer  = joined with the scorer code: keep score, edit roster
+//   member  = joined with the team code: watch, see player profiles, edit their own profile
+//   anyone  = can watch score and stats ONLY if the team is set to public
+// Player profiles (height, school...) are never public.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function teamData(t) { return get(/databases/$(database)/documents/teams/$(t)).data; }
+    function memberPath(t) { return /databases/$(database)/documents/teams/$(t)/members/$(me()); }
+    function isOwner(t) { return signedIn() && teamData(t).owner == me(); }
+    function isMember(t) { return signedIn() && exists(memberPath(t)); }
+    function isScorer(t) { return isOwner(t) || (isMember(t) && get(memberPath(t)).data.role == 'scorer'); }
+    function canWatch(t) { return teamData(t).public == true || isOwner(t) || isMember(t); }
+    function codeData(c) { return get(/databases/$(database)/documents/codes/$(c)).data; }
+
+    // Each person's list of teams
+    match /users/{uid} {
+      allow read, write: if signedIn() && me() == uid;
+    }
+
+    // Join codes: you can look one up only if you already know it (no listing)
+    match /codes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.owner == me() && code.size() == 6;
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.owner == me();
+    }
+
+    match /teams/{t} {
+      allow get: if resource.data.public == true
+                 || (signedIn() && (resource.data.owner == me() || isMember(t)));
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.owner == me();
+      allow update: if isScorer(t)
+                    && request.resource.data.owner == resource.data.owner
+                    && (isOwner(t) || request.resource.data.public == resource.data.public);
+      allow delete: if isOwner(t);
+
+      // The join codes themselves: only the owner sees them
+      match /private/{doc} {
+        allow read, write: if isOwner(t);
+      }
+
+      // Joining: you must give a real code for THIS team. Scorer role needs the scorer code.
+      match /members/{uid} {
+        allow get: if signedIn() && (uid == me() || isOwner(t));
+        allow list: if isOwner(t);
+        allow create: if signedIn() && uid == me()
+          && codeData(request.resource.data.code).teamId == t
+          && (request.resource.data.role == 'member'
+              || (request.resource.data.role == 'scorer' && codeData(request.resource.data.code).scorer == true));
+        allow update: if false;
+        allow delete: if signedIn() && (uid == me() || isOwner(t));
+      }
+
+      match /games/{game} {
+        allow read: if canWatch(t);
+        allow write: if isScorer(t);
+      }
+
+      match /profiles/{player} {
+        allow read: if isOwner(t) || isMember(t);
+        allow create, update: if isOwner(t)
+          || (isMember(t)
+              && request.resource.data.claimedBy == me()
+              && (resource == null
+                  || resource.data.get('claimedBy', null) == null
+                  || resource.data.claimedBy == me()));
+        allow delete: if isOwner(t);
+      }
+    }
+  }
+}
